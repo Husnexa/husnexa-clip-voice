@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+
+# local-only files (contain machine paths or are review notes)
+*.lnk
+.unslop-anything/
+
+# user settings and generated outputs
+settings.json
+*.wav
+*.mp3
+*.m4a
+*.srt
+*.txt
+!README.md

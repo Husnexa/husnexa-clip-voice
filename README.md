@@ -1,0 +1,47 @@
+# Husnexa Clip Voice
+
+A small Windows desktop tool that turns a video (or audio file) into clean audio and text.
+
+- **Video to audio:** MP3, WAV, M4A, FLAC, OGG, OPUS. The whole file or only a selected part (start + end or duration).
+- **Remove music, keep the voice:** AI separation (Demucs).
+- **Remove noise** and **normalize volume** (ffmpeg).
+- **Transcript (TXT) and SRT subtitles:** AI transcription (faster-whisper), about 99 languages including Urdu, English, Punjabi and Arabic.
+- Every feature is its own checkbox. Presets for "audio only", "transcript only" and "clean voice".
+- Stream copy when the source audio already is the wanted format (instant, no quality loss).
+- Gentle mode keeps CPU/GPU load low. Dark and light themes with a choice of accent colour.
+
+## Requirements
+
+- Windows 10/11
+- Python 3.11 or newer (with tkinter, included in the standard installer)
+- [ffmpeg](https://ffmpeg.org/) on your PATH (for example `winget install Gyan.FFmpeg`)
+- Optional: an NVIDIA GPU makes the AI features much faster
+
+## Run
+
+```powershell
+python video_to_audio.py
+```
+
+or double-click `run.bat`.
+
+## Optional AI features
+
+Music removal and transcription need extra packages (PyTorch + Demucs, faster-whisper), about 2-3 GB in total.
+They are **not** installed by default. Press the **Install** button next to the option inside the app; the packages go
+into their own virtual environment at `%LOCALAPPDATA%\VideoToAudio\venv`, so your system Python is not touched.
+AI models are downloaded the first time you use them.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `video_to_audio.py` | the app (window, options, pipeline) |
+| `separate_voice.py` | helper: music removal with Demucs |
+| `transcribe.py` | helper: transcript and SRT with faster-whisper |
+| `run.bat` | starts the app without a console window |
+| `icon.ico`, `app_icon.png`, `logo_small*.png`, `icons/` | icon and logo files |
+
+---
+
+Crafted by M. Husnan
