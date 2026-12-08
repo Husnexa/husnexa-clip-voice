@@ -42,6 +42,15 @@ AI models are downloaded the first time you use them.
 | `run.bat` | starts the app without a console window |
 | `icon.ico`, `app_icon.png`, `logo_small*.png`, `icons/` | icon and logo files |
 
+## Third-party tools
+
+The app calls [ffmpeg](https://ffmpeg.org/), [Demucs](https://github.com/adefossez/demucs) and
+[faster-whisper](https://github.com/SYSTRAN/faster-whisper). They are installed separately and keep their own licenses.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
+
 ---
 
 Crafted by M. Husnan
