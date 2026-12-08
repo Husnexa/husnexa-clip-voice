@@ -10,6 +10,14 @@ A small Windows desktop tool that turns a video (or audio file) into clean audio
 - Stream copy when the source audio already is the wanted format (instant, no quality loss).
 - Gentle mode keeps CPU/GPU load low. Dark and light themes with a choice of accent colour.
 
+## Screenshots
+
+![Clean voice preset, Graphite theme with Blue accent](screenshots/main-graphite.png)
+
+| Selected part, Midnight + Violet | Transcript only, Light + Teal |
+|---|---|
+| ![Convert only 1:30 to 4:45](screenshots/range-midnight.png) | ![Transcript and SRT, no audio file](screenshots/transcript-light.png) |
+
 ## Requirements
 
 - Windows 10/11
