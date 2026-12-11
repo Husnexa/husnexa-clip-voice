@@ -55,6 +55,10 @@ AI models are downloaded the first time you use them.
 The app calls [ffmpeg](https://ffmpeg.org/), [Demucs](https://github.com/adefossez/demucs) and
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper). They are installed separately and keep their own licenses.
 
+## Support
+
+Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/husnexa-clip-voice/issues).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
