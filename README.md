@@ -18,6 +18,13 @@ A small Windows desktop tool that turns a video (or audio file) into clean audio
 |---|---|
 | ![Convert only 1:30 to 4:45](screenshots/range-midnight.png) | ![Transcript and SRT, no audio file](screenshots/transcript-light.png) |
 
+## Download
+
+Get the latest **`Husnexa-Clip-Voice-Windows.zip`** from [Releases](https://github.com/Husnexa/husnexa-clip-voice/releases/latest),
+unzip it anywhere and run `Husnexa Clip Voice.exe`. No Python needed for converting audio; you only need
+[ffmpeg](https://ffmpeg.org/) (for example `winget install Gyan.FFmpeg`). Music removal and transcripts still need
+Python 3.11+ installed, because their AI packages are installed into their own folder the first time.
+
 ## Requirements
 
 - Windows 10/11

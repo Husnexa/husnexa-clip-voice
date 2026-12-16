@@ -33,7 +33,8 @@ def marker(which):
 
 
 BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
-HERE = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)  # running as the packaged .exe
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "VideoToAudio")
 VENV_DIR = os.path.join(DATA_DIR, "venv")
 VENV_PY = os.path.join(VENV_DIR, "Scripts", "python.exe")
@@ -174,6 +175,17 @@ def find_tool(name):
 
 
 def base_python():
+    """A real Python to build the AI venv with. The packaged .exe has none inside, so use the installed one."""
+    if FROZEN:
+        for cmd in (["py", "-3"], ["python"]):
+            try:
+                out = subprocess.run(cmd + ["-c", "import sys; print(sys.executable)"], capture_output=True,
+                                     text=True, creationflags=NO_WINDOW, timeout=20)
+                if out.returncode == 0 and out.stdout.strip():
+                    return out.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return None
     exe = sys.executable
     if exe.lower().endswith("pythonw.exe"):
         cand = exe[:-len("pythonw.exe")] + "python.exe"
@@ -1082,7 +1094,13 @@ class InstallWindow(tk.Toplevel):
         ok = True
         if not os.path.exists(VENV_PY):
             os.makedirs(DATA_DIR, exist_ok=True)
-            ok = self._exec([base_python(), "-m", "venv", VENV_DIR]) == 0
+            py = base_python()
+            if not py:
+                self.log("Python 3.11 or newer is needed for the AI features. "
+                         "Install it from python.org (tick 'Add to PATH'), then press Install again.")
+                ok = False
+            else:
+                ok = self._exec([py, "-m", "venv", VENV_DIR]) == 0
         for step in self.steps if ok else []:
             if self.closed:
                 return
