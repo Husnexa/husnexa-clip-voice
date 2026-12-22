@@ -2,6 +2,8 @@
 
 A small Windows desktop tool that turns a video (or audio file) into clean audio and text.
 
+<img src="screenshots/demo.gif" alt="Clip Voice demo" width="600">
+
 - **Video to audio:** MP3, WAV, M4A, FLAC, OGG, OPUS. The whole file or only a selected part (start + end or duration).
 - **Remove music, keep the voice:** AI separation (Demucs).
 - **Remove noise** and **normalize volume** (ffmpeg).
