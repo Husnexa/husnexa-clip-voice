@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+build/
+dist/
 
 # local-only files (contain machine paths or are review notes)
 *.lnk
@@ -11,5 +13,3 @@ settings.json
 *.mp3
 *.m4a
 *.srt
-*.txt
-!README.md

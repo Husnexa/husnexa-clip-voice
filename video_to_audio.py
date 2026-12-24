@@ -12,6 +12,7 @@ AI feature packages are installed into a separate folder (venv); the system Pyth
 """
 import glob
 import json
+import math
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -67,12 +69,15 @@ ACCENTS = {  # accent, hover, pressed, soft (used for section headings on dark t
 def load_settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def save_settings(d):
+    """Changes only the given keys, the other saved settings stay."""
+    d = {**load_settings(), **d}
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -150,18 +155,51 @@ LANGS = {
 WHISPER_MODELS = ["small", "medium", "large-v3"]
 
 # Pip steps for the optional AI features (installed into VENV_DIR only).
-WHISPER_STEPS = [["install", "faster-whisper"]]
+# Fixed versions: the set that was tested together, so a later release cannot break the install.
+TORCH = ["torch==2.11.0", "torchaudio==2.11.0"]
+PY_VERSIONS = ("3.12", "3.13", "3.11", "3.14")  # the Python versions these packages exist for, best first
 
 
-def music_steps(has_nvidia):
-    torch_step = ["install", "torch", "torchaudio"]
-    if has_nvidia:
-        torch_step += ["--index-url", "https://download.pytorch.org/whl/cu128"]
+def nvidia_card():
+    """None without an NVIDIA card, else its compute capability (0.0 when the driver does not say)."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=compute_cap", "--format=csv,noheader"], capture_output=True,
+                             encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    caps = [float(x) for x in re.findall(r"^\s*(\d+\.\d+)\s*$", out.stdout, re.M)]
+    return max(caps, default=0.0)
+
+
+def has_gpu_torch():
+    return os.path.exists(os.path.join(VENV_DIR, "Lib", "site-packages", "torch", "lib", "cublas64_12.dll"))
+
+
+def whisper_steps(card):
+    # av is fixed too: faster-whisper 1.2.1 does not work with av 19
+    steps = [["install", "faster-whisper==1.2.1", "ctranslate2==4.9.2", "av==18.1.1", "numpy==2.4.6",
+              "onnxruntime==1.32.0", "tokenizers==0.23.3", "huggingface_hub==2.6.0"]]
+    if card is not None and not has_gpu_torch():  # the GPU version of PyTorch already brings this library
+        steps.append(["install", "nvidia-cublas-cu12==12.9.1.4"])
+    return steps
+
+
+def music_steps(card):
+    torch_step = ["install"] + TORCH
+    if card is not None:
+        # cu128 builds dropped the cards before GTX 16xx/RTX (compute capability 7.5), cu126 still has them
+        torch_step += ["--index-url", "https://download.pytorch.org/whl/" + ("cu126" if 0 < card < 7.5 else "cu128")]
     return [torch_step,
-            ["install", "demucs", "--no-deps"],
-            ["install", "numpy"],
+            ["install", "demucs==4.1.0", "--no-deps"],
+            ["install", "numpy==2.4.6"],
             # --no-deps so pip does not swap our GPU torch for a CPU build from PyPI
-            ["install", "--no-deps", "julius", "einops", "pyyaml", "tqdm", "openunmix", "lameenc"]]
+            ["install", "--no-deps", "julius==0.2.8", "einops==0.8.2", "pyyaml==6.0.4", "tqdm==4.70.1",
+             "openunmix==1.3.0", "lameenc==1.9.0"]]
 
 
 def find_tool(name):
@@ -174,24 +212,83 @@ def find_tool(name):
     return hits[0] if hits else None
 
 
-def base_python():
-    """A real Python to build the AI venv with. The packaged .exe has none inside, so use the installed one."""
+def child_env():
+    """Environment for the programs we start: a real Python must not see the .exe's own Tcl/Tk folders."""
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     if FROZEN:
-        for cmd in (["py", "-3"], ["python"]):
-            try:
-                out = subprocess.run(cmd + ["-c", "import sys; print(sys.executable)"], capture_output=True,
-                                     text=True, creationflags=NO_WINDOW, timeout=20)
-                if out.returncode == 0 and out.stdout.strip():
-                    return out.stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                pass
+        for k in ("TCL_LIBRARY", "TK_LIBRARY"):
+            env.pop(k, None)
+    return env
+
+
+def kill_tree(proc):
+    """Stop a process and everything it started (python -m venv, pip and the AI helpers have children)."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                       creationflags=NO_WINDOW, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def remove_tree(path):
+    """Delete a folder; a just-killed process can hold its files for a moment."""
+    for _ in range(20):
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            return
+        time.sleep(0.25)
+
+
+def python_info(cmd):
+    """(path, 'major.minor') of a usable 64-bit Python with pip and venv, else None."""
+    code = ("import sys, struct, venv, ensurepip; "
+            "print(sys.executable); print('%d.%d' % sys.version_info[:2], struct.calcsize('P') * 8)")
+    try:
+        out = subprocess.run(cmd + ["-c", code], capture_output=True, encoding="utf-8", errors="replace",
+                             env=dict(child_env(), PYTHON_MANAGER_AUTOMATIC_INSTALL="false"),
+                             creationflags=NO_WINDOW, timeout=20)
+        exe, ver = out.stdout.strip().splitlines()[-2:]
+        ver, bits = ver.split()
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    exe = sys.executable
-    if exe.lower().endswith("pythonw.exe"):
-        cand = exe[:-len("pythonw.exe")] + "python.exe"
-        if os.path.exists(cand):
-            return cand
-    return exe
+    # Microsoft Store Python: writes to AppData are redirected, and without it "python" only opens the Store
+    if out.returncode != 0 or bits != "64" or "\\windowsapps\\" in exe.lower():
+        return None
+    return exe, ver
+
+
+def base_python():
+    """A Python the AI packages exist for (the packaged .exe has none inside, so an installed one is used)."""
+    cands = []
+    if not FROZEN:
+        exe = sys.executable
+        if exe.lower().endswith("pythonw.exe"):
+            exe = exe[:-len("pythonw.exe")] + "python.exe"
+        cands.append([exe])
+    if shutil.which("py"):
+        cands += [["py", "-" + v] for v in PY_VERSIONS]
+    for v in PY_VERSIONS:
+        d = "Python" + v.replace(".", "")
+        for root in (os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Python"),
+                     os.environ.get("ProgramFiles", "")):
+            exe = os.path.join(root, d, "python.exe")
+            if os.path.isfile(exe):
+                cands.append([exe])
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        exe = os.path.join(folder.strip('"'), "python.exe")
+        if "\\windowsapps" not in exe.lower() and os.path.isfile(exe):
+            cands.append([exe])
+    for cmd in cands:
+        info = python_info(cmd)
+        if info and info[1] in PY_VERSIONS:
+            return info[0]
+    return None
 
 
 def parse_time(text):
@@ -205,17 +302,17 @@ def parse_time(text):
     total = 0.0
     for p in parts:
         val = float(p)
-        if val < 0:
+        if not math.isfinite(val) or val < 0:  # float() also accepts "nan" and "inf"
             raise ValueError(text)
         total = total * 60 + val
     return total
 
 
 def fmt_time(sec):
-    sec = max(0.0, sec)
+    sec = round(max(0.0, sec), 2)
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
-    s = sec - h * 3600 - m * 60
+    s = round(sec - h * 3600 - m * 60, 2)
     return f"{h:02d}:{m:02d}:{s:05.2f}" if s % 1 else f"{h:02d}:{m:02d}:{int(s):02d}"
 
 
@@ -244,10 +341,14 @@ class ScrollFrame(ttk.Frame):
         self.canvas.configure(yscrollcommand=sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
+        for ev in ("<MouseWheel>", "<Shift-MouseWheel>"):  # the wheel must never change a setting
+            self.unbind_class("TCombobox", ev)
         self.canvas.bind_all("<MouseWheel>", self._wheel)
 
     def _wheel(self, e):
-        if isinstance(e.widget, ttk.Combobox):
+        """Scroll the page when the pointer is over it (not over an open dropdown list or another window)."""
+        path = str(e.widget)
+        if not path.startswith(str(self)) or ".popdown" in path:
             return
         self.canvas.yview_scroll(int(-e.delta / 120), "units")
 
@@ -256,19 +357,32 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Husnexa Clip Voice")
-        self.geometry(f"720x{min(860, self.winfo_screenheight() - 90)}")
-        self.minsize(620, 560)
+        # fonts follow the Windows scaling (125 %, 150 %...), so the window sizes must follow it too
+        self.scale = max(1.0, float(self.tk.call("tk", "scaling")) * 72 / 96)
+        self.geometry(f"{min(self.px(720), self.winfo_screenwidth() - 20)}x"
+                      f"{min(self.px(860), self.winfo_screenheight() - 90)}")
+        self.minsize(min(self.px(620), self.winfo_screenwidth() - 20),
+                     min(self.px(560), self.winfo_screenheight() - 90))
         self.configure(bg=BG)
         self._style()
 
-        self.ffmpeg = find_tool("ffmpeg")
-        self.ffprobe = find_tool("ffprobe")
-        self.duration = None
+        self.ffmpeg = self.ffprobe = None
+        saved = load_settings().get("ffmpeg")
+        if isinstance(saved, str) and os.path.isfile(saved):  # chosen earlier with "Set ffmpeg..."
+            self._use_ffmpeg(saved)
+        self.ffmpeg = self.ffmpeg or find_tool("ffmpeg")
+        self.ffprobe = self.ffprobe or find_tool("ffprobe")
+        self._reset_probe()
+        self._probe_id = 0
+        self._probing = None
+        self._start_waiting = False
         self.proc = None
+        self.worker = None
+        self.installer = None
+        self.closing = False
         self.cancelled = False
         self.has_music_ai = False
         self.has_whisper = False
-        self.audio_codec, self.audio_kbps = None, 0
         self._stage_base = 0.0
         self._stage_span = 100.0
         self._tail = []
@@ -298,14 +412,62 @@ class App(tk.Tk):
         self.var_status = v(value="Choose a video file first.")
         self.var_info = v()
         self._auto_outdir = ""
-        self.var_music_state = v(value="checking...")
-        self.var_whisper_state = v(value="checking...")
+        self.var_music_state = v()
+        self.var_whisper_state = v()
 
         self._build()
         self._refresh()
-        threading.Thread(target=self._check_ai, daemon=True).start()
+        self._check_ai()
+        for var in (self.var_start, self.var_end):  # changing a time means: convert only a part
+            var.trace_add("write", self._to_part)
+        self.bind("<Return>", self._on_enter)
+        self.bind("<Escape>", lambda e: self.cancel() if self._working() else None)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         if not self.ffmpeg:
-            messagebox.showwarning("ffmpeg not found", "ffmpeg was not found. Use 'Set ffmpeg...' to point to ffmpeg.exe.")
+            self.after(300, self._warn_ffmpeg)
+
+    def px(self, n):
+        return int(round(n * self.scale))
+
+    def _warn_ffmpeg(self):
+        messagebox.showwarning("ffmpeg not found",
+                               "This app needs ffmpeg, and it was not found.\n\n"
+                               "Install it with:  winget install Gyan.FFmpeg\nand start the app again, "
+                               "or use 'Set ffmpeg...' to choose your ffmpeg.exe.")
+
+    def _working(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def _on_enter(self, e):
+        if isinstance(e.widget, ttk.Button):
+            e.widget.invoke()
+        elif not self._working():
+            self.start()
+
+    def _to_part(self, *_):
+        if self.var_mode.get() != "part":
+            self.var_mode.set("part")
+            self._refresh()
+
+    def on_close(self):
+        """Never leave ffmpeg, the AI helper or pip running behind a closed window."""
+        if self.closing:
+            return
+        busy = "A conversion" if self._working() else "An install" if self.installer else None
+        if busy and not messagebox.askyesno("Close?", f"{busy} is still running. Stop it and close the app?"):
+            return
+        self.closing = True
+        if self.installer:
+            self.installer.stop()
+        self.cancel()
+        self.withdraw()
+        self._close_when_done(time.monotonic() + 20)
+
+    def _close_when_done(self, deadline):
+        if self._working() and time.monotonic() < deadline:  # it is removing its unfinished files
+            self.after(100, self._close_when_done, deadline)
+        else:
+            self.destroy()
 
     # ------------------------------------------------------------------ UI
     def apply_theme(self, *_):
@@ -407,7 +569,7 @@ class App(tk.Tk):
         ttk.Button(row, text="Set ffmpeg...", command=self.pick_ffmpeg).pack(side="right")
         self.bar = ttk.Progressbar(bottom, maximum=100)
         self.bar.pack(fill="x", pady=(8, 2))
-        status = ttk.Label(bottom, textvariable=self.var_status, wraplength=650)
+        status = ttk.Label(bottom, textvariable=self.var_status, wraplength=self.px(650))
         status.pack(fill="x")
         self._autowrap(status)
 
@@ -434,6 +596,7 @@ class App(tk.Tk):
         sf = ScrollFrame(self)
         sf.pack(side="top", fill="both", expand=True)
         self._canvas = sf.canvas
+        bottom.lift()  # Tab goes through the page first, then to Convert
         root = sf.inner
         pad = {"padx": 10, "pady": 5}
 
@@ -469,20 +632,8 @@ class App(tk.Tk):
         ttk.Label(f2, text="Empty = until the end").grid(row=3, column=2, rowspan=2, sticky="w", padx=8)
         ttk.Button(f2, text="Full range", command=self.reset_range).grid(row=5, column=1, sticky="w", pady=(2, 8))
 
-        def to_part(event=None):
-            """Touching a time field (or its radio) means: convert only a part."""
-            nav = {"Tab", "ISO_Left_Tab", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
-                   "Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Caps_Lock"}
-            typed = event is not None and event.type == tk.EventType.KeyPress and event.keysym not in nav
-            clicked = event is None or event.type == tk.EventType.ButtonPress
-            if (typed or clicked) and self.var_mode.get() != "part":
-                self.var_mode.set("part")
-                self._refresh()
-        for w in (self.e_start, self.e_end):
-            w.bind("<Button-1>", to_part, add="+")
-            w.bind("<Key>", to_part, add="+")
         for w in (self.r_end, self.r_dur):
-            w.configure(command=to_part)
+            w.configure(command=self._to_part)
 
         # quick presets
         fp = ttk.Frame(root)
@@ -550,7 +701,7 @@ class App(tk.Tk):
         self.c_offset = ttk.Checkbutton(f3, text="Use original video time in SRT (for selected part)",
                                         variable=self.var_offset)
         self.c_offset.grid(row=9, column=0, columnspan=3, sticky="w", padx=(30, 8), pady=(0, 6))
-        tip = ttk.Label(f3, wraplength=620, style="Muted.TLabel",
+        tip = ttk.Label(f3, wraplength=self.px(620), style="Muted.TLabel",
                         text="Transcript only? Untick 'Create audio file' (works for audio files too). Auto-detect handles ~99 languages. "
                        "Tip: a bigger model is more accurate (use large-v3 for Urdu, Punjabi, Arabic) but needs a bigger download and more time. "
                        "For videos with music, tick 'Remove music' too - the transcript gets better."
@@ -558,7 +709,7 @@ class App(tk.Tk):
         tip.grid(row=10, column=0, columnspan=3, sticky="ew", padx=8, pady=(0, 6))
         self._autowrap(tip, 16)
 
-        ttk.Checkbutton(f3, text="Gentle mode: keep CPU/GPU load low (a bit slower, PC stays smooth)",
+        ttk.Checkbutton(f3, text="Gentle mode: lower CPU/GPU load (a bit slower, PC stays smooth)",
                         variable=self.var_gentle).grid(row=11, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 6))
 
 
@@ -597,35 +748,47 @@ class App(tk.Tk):
     def _check_ai(self):
         self.has_music_ai = os.path.exists(marker("music"))
         self.has_whisper = os.path.exists(marker("whisper"))
-        self.after(0, self._show_ai_state)
-
-    def _show_ai_state(self):
-        self.var_music_state.set("ready" if self.has_music_ai else "not installed (~2-3 GB, one time)")
-        self.var_whisper_state.set("ready" if self.has_whisper else "not installed (~300 MB + model)")
-        self.btn_inst_music.configure(state="disabled" if self.has_music_ai else "normal")
-        self.btn_inst_whisper.configure(state="disabled" if self.has_whisper else "normal")
+        self.var_music_state.set("ready" if self.has_music_ai else "not installed (one-time download)")
+        self.var_whisper_state.set("ready" if self.has_whisper else "not installed (one-time download)")
+        busy = self.installer is not None
+        self.btn_inst_music.configure(state="disabled" if self.has_music_ai or busy else "normal")
+        self.btn_inst_whisper.configure(state="disabled" if self.has_whisper or busy else "normal")
 
     def install(self, which):
+        if self.installer:  # one at a time: both write into the same folder
+            self.installer.lift()
+            return
+        if self._working():
+            messagebox.showinfo("Please wait", "Wait until the conversion is finished, then press Install again.")
+            return
+        card = nvidia_card()
         if which == "music":
-            has_nv = shutil.which("nvidia-smi") is not None
-            steps = music_steps(has_nv)
+            steps = music_steps(card)
+            size = "about 3 GB (NVIDIA GPU version)" if card is not None else "about 200 MB (CPU version)"
             msg = ("This will install the music-removal AI (Demucs + PyTorch).\n\n"
-                   f"Download size: about 2-3 GB ({'NVIDIA GPU version' if has_nv else 'CPU version'}).\n"
+                   f"Download size: {size}.\n"
                    "The AI model (~80 MB) is also downloaded on first use.\n\nInstall now?")
         else:
-            steps = WHISPER_STEPS
-            msg = ("This will install the transcription AI (faster-whisper): about 300 MB.\n"
+            steps = whisper_steps(card)
+            size = "about 700 MB (with NVIDIA GPU support)" if len(steps) > 1 else "about 100 MB"
+            msg = (f"This will install the transcription AI (faster-whisper): {size}.\n"
                    "The model is downloaded on first use "
                    "(small ~0.5 GB, medium ~1.5 GB, large-v3 ~3 GB).\n\nInstall now?")
         if not messagebox.askyesno("Install", msg):
             return
-        InstallWindow(self, which, steps, self._check_ai)
+        self.installer = InstallWindow(self, which, steps, self._install_done)
+        self._check_ai()
+
+    def _install_done(self):
+        self.installer = None
+        self._check_ai()
 
     # --------------------------------------------------------------- pickers
     def pick_file(self):
         path = filedialog.askopenfilename(
             title="Choose video",
-            filetypes=[("Video/Audio", "*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv *.m4v *.ts *.3gp *.mp3 *.m4a *.wav"),
+            filetypes=[("Video/Audio", "*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv *.m4v *.ts *.3gp *.mp3 *.m4a "
+                                       "*.wav *.aac *.flac *.ogg *.opus *.wma"),
                        ("All files", "*.*")])
         if path:
             path = os.path.normpath(path)
@@ -644,10 +807,14 @@ class App(tk.Tk):
     def pick_ffmpeg(self):
         p = filedialog.askopenfilename(title="Choose ffmpeg.exe", filetypes=[("ffmpeg", "ffmpeg.exe")])
         if p:
-            self.ffmpeg = p
-            probe = os.path.join(os.path.dirname(p), "ffprobe.exe")
-            self.ffprobe = probe if os.path.exists(probe) else self.ffprobe
+            self._use_ffmpeg(os.path.normpath(p))
+            save_settings({"ffmpeg": self.ffmpeg})
             self.var_status.set("ffmpeg path set.")
+
+    def _use_ffmpeg(self, path):
+        self.ffmpeg = path
+        probe = os.path.join(os.path.dirname(path), "ffprobe.exe")
+        self.ffprobe = probe if os.path.exists(probe) else self.ffprobe
 
     def reset_range(self):
         self.var_start.set("0:00")
@@ -656,35 +823,86 @@ class App(tk.Tk):
         self.var_mode.set("full")
         self._refresh()
 
-    def probe(self, path):
+    def _reset_probe(self):
+        self.probed = None            # the file the values below belong to
         self.duration = None
-        self.audio_codec, self.audio_kbps = None, 0
+        self.duration_exact = False   # False: only an estimate, never cut or refuse a range because of it
+        self.has_audio = True
+        self.audio_codec, self.audio_kbps, self.audio_rate = None, 0, 0
+
+    def probe(self, path):
+        """Read length and audio format in the background (a network file can take long); see _probed()."""
+        self._reset_probe()
+        self._probe_id += 1
         self.var_info.set("")
         if not self.ffprobe:
+            self.probed = path
             self.var_status.set("ffprobe not found, duration is not shown (conversion still works).")
             return
+        self._probing = path
+        self.var_status.set("Reading the file...")
+        threading.Thread(target=self._probe_work, args=(self._probe_id, path), daemon=True).start()
+
+    def _probe_work(self, pid, path):
+        """Worker thread. ffprobe only guesses the length of files without an index (raw AAC, many MP3s):
+        for those the packets are counted."""
+        def tool(exe, *args, timeout=60):
+            return subprocess.run([exe, "-v", "error", *args], capture_output=True, encoding="utf-8",
+                                  errors="replace", creationflags=NO_WINDOW, timeout=timeout).stdout
+        r = dict(duration=None, duration_exact=False, has_audio=True, audio_codec=None, audio_kbps=0, audio_rate=0)
+        err = None
         try:
-            out = subprocess.run(
-                [self.ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-                capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
-            data = json.loads(out.stdout or "{}")
-            audio = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
-            if not audio:
-                self.var_status.set("No audio track found in this file!")
-                return
-            self.audio_codec = audio[0].get("codec_name")
-            self.audio_kbps = int(audio[0].get("bit_rate") or 0) // 1000
-            self.duration = float(data["format"]["duration"])
-            self.var_info.set(f"Duration: {fmt_time(self.duration)}  ({self.duration:.1f} sec)")
-            self.var_status.set("Ready. Pick your options and press Convert.")
+            data = json.loads(tool(self.ffprobe, "-print_format", "json", "-show_format", "-show_streams", path) or "{}")
+            fmt = data.get("format", {})
+            audio = [x for x in data.get("streams", []) if x.get("codec_type") == "audio"]
+            if not fmt:
+                err = "This file could not be read. Is it a video or audio file?"
+            elif not audio:
+                r["has_audio"] = False
+            else:
+                r["audio_codec"] = audio[0].get("codec_name")
+                r["audio_rate"] = int(audio[0].get("sample_rate") or 0)
+                r["audio_kbps"] = int(audio[0].get("bit_rate") or 0) // 1000
+                if not r["audio_kbps"]:  # MKV/WebM do not store it: measure the first 30 seconds
+                    got = tool(self.ffprobe, "-select_streams", "a:0", "-read_intervals", "%+30", "-show_entries",
+                               "packet=pts_time,size", "-of", "csv=p=0", path)
+                    pk = [(float(t), int(n)) for t, n in re.findall(r"^(-?[\d.]+),(\d+)", got, re.M)]
+                    if len(pk) > 10 and pk[-1][0] > pk[0][0]:
+                        r["audio_kbps"] = int(sum(n for _, n in pk[:-1]) * 8 / (pk[-1][0] - pk[0][0]) / 1000)
+                if fmt.get("duration"):
+                    r["duration"], r["duration_exact"] = float(fmt["duration"]), True
+                guessed = {"mp3", "aac", "ac3", "eac3", "dts", "truehd", "amr", "mpeg"}
+                if not r["duration"] or guessed & set(fmt.get("format_name", "").split(",")):
+                    r["duration_exact"] = False
+                    if self.ffmpeg:
+                        got = re.findall(r"out_time_us=(\d+)", tool(self.ffmpeg, "-i", path, "-map", "0:a:0", "-c", "copy",
+                                                                    "-f", "null", "-progress", "pipe:1", "-", timeout=600))
+                        if got and int(got[-1]) > 0:
+                            r["duration"], r["duration_exact"] = int(got[-1]) / 1e6, True
         except Exception as e:  # noqa: BLE001
-            self.var_status.set(f"Could not read the file: {e}")
+            err = f"Could not read the file: {e}"
+        self._ui(self._probed, pid, path, r, err)
+
+    def _probed(self, pid, path, r, err):
+        if pid != self._probe_id:
+            return  # another file was chosen meanwhile
+        self.probed, self._probing = path, None
+        for k, v in r.items():
+            setattr(self, k, v)
+        if self.duration is not None:
+            about = "" if self.duration_exact else "about "
+            self.var_info.set(f"Duration: {about}{fmt_time(self.duration)}  ({self.duration:.1f} sec)")
+        self.var_status.set(err or ("Ready. Pick your options and press Convert." if self.has_audio
+                                    else "No audio track found in this file!"))
+        if self._start_waiting:
+            self._start_waiting = False
+            self.start()
 
     # ------------------------------------------------------------ validation
     def _range(self):
-        """Returns (start, length_or_None). Raises ValueError with a user message."""
+        """Returns (start, length_or_None, cut): cut = the user gave an end. Raises ValueError with a user message."""
         if self.var_mode.get() == "full":
-            return 0.0, self.duration
+            return 0.0, self.duration, False
         try:
             start = parse_time(self.var_start.get())
         except ValueError:
@@ -699,12 +917,12 @@ class App(tk.Tk):
             length = v - start if self.var_end_kind.get() == "end" else v
             if length <= 0:
                 raise ValueError("End time must be greater than the start time.")
-        if self.duration is not None:
+        if self.duration is not None and self.duration_exact:
             if start >= self.duration:
                 raise ValueError(f"Start time is beyond the end of the video ({fmt_time(self.duration)}).")
             max_len = self.duration - start
             length = max_len if length is None else min(length, max_len)
-        return start, length
+        return start, length, bool(end_txt)
 
     def _can_copy(self, fmt):
         """True when the source audio already is the wanted codec at <= the wanted bitrate:
@@ -722,17 +940,31 @@ class App(tk.Tk):
             nr, nf = NOISE_LEVELS[self.var_noise_level.get()]
             f += ["highpass=f=80", f"afftdn=nr={nr}:nf={nf}:tn=1"]
         if self.var_norm.get():
-            f += ["loudnorm=I=-16:TP=-1.5:LRA=11", "aresample=44100"]
+            # loudnorm works at 192 kHz inside: go back to the rate of the source (the AI voice track is 44.1 kHz)
+            rate = 44100 if self.var_music.get() else self.audio_rate or 48000
+            f += ["loudnorm=I=-16:TP=-1.5:LRA=11", f"aresample={rate}"]
         return ["-af", ",".join(f)] if f else []
 
     # ------------------------------------------------------------ run control
     def start(self):
-        src = self.var_file.get().strip()
+        if self._working() or self.closing:
+            return
+        src = self.var_file.get().strip().strip('"')
         if not src or not os.path.isfile(src):
             messagebox.showerror("Error", "Please choose a valid video file first.")
             return
         if not self.ffmpeg:
             messagebox.showerror("Error", "ffmpeg was not found. Use 'Set ffmpeg...' to set its path.")
+            return
+        if self.probed != src:  # typed path, or still being read: continue as soon as it is known
+            self._start_waiting = True
+            if self._probing != src:
+                self.probe(src)
+            if self.probed != src:
+                return
+            self._start_waiting = False
+        if not self.has_audio:
+            messagebox.showerror("No audio", "This file has no audio track, so there is nothing to convert.")
             return
         want_audio = self.var_want_audio.get()
         want_txt, want_srt = self.var_txt.get(), self.var_srt.get()
@@ -748,15 +980,23 @@ class App(tk.Tk):
             messagebox.showinfo("Install needed", "Transcript/SRT needs its AI package. "
                                                    "Press the Install button next to that option.")
             return
+        if self.installer and (want_music or want_txt or want_srt):
+            messagebox.showinfo("Please wait", "Wait until the install is finished, then press Convert again.")
+            return
         try:
-            start, length = self._range()
+            start, length, cut = self._range()
         except ValueError as e:
             messagebox.showerror("Invalid time", str(e))
             return
 
         fmt = FORMATS[self.var_fmt.get()]
         outdir = self.var_outdir.get().strip() or os.path.dirname(src)
-        os.makedirs(outdir, exist_ok=True)
+        try:
+            os.makedirs(outdir, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror("Save to", f"This folder cannot be used:\n{outdir}\n\n{e.strerror or e}\n\n"
+                                            "Choose another folder in 'Save to'.")
+            return
         base = os.path.splitext(os.path.basename(src))[0]
         part = self.var_mode.get() == "part"
         if part:
@@ -776,7 +1016,7 @@ class App(tk.Tk):
         stem = pick_stem(outdir, base, sfx)
 
         opts = dict(
-            src=src, start=start, length=length if part else None, total=length, part=part,
+            src=src, start=start, length=length if cut else None, total=length, part=part,
             fmt=fmt, quality=self.var_q.get(), outdir=outdir, stem=stem, voice_sfx=voice_sfx,
             audio=want_audio, music=want_music, music_file=want_audio and want_music and self.var_music_file.get(),
             txt=want_txt, srt=want_srt, lang=LANGS[self.var_lang.get()], wmodel=self.var_wmodel.get(),
@@ -788,19 +1028,21 @@ class App(tk.Tk):
         self.btn_cancel.configure(state="normal")
         self.bar["value"] = 0
         self.var_status.set("Starting...")
-        threading.Thread(target=self._work, args=(opts,), daemon=True).start()
+        self.worker = threading.Thread(target=self._work, args=(opts,), daemon=True)
+        self.worker.start()
 
     def cancel(self):
         self.cancelled = True
-        if self.proc:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
+        self._start_waiting = False
+        kill_tree(self.proc)
 
     # ------------------------------------------------------------ pipeline
     def _ui(self, fn, *args):
-        self.after(0, fn, *args)
+        """Run fn in the window's thread."""
+        try:
+            self.after(0, fn, *args)
+        except (RuntimeError, tk.TclError):
+            pass  # the window is already closed
 
     def _set_stage(self, text, base, span):
         self._stage_base, self._stage_span = base, span
@@ -828,11 +1070,12 @@ class App(tk.Tk):
         """Run a command, stream merged stdout/stderr line by line (splits on \\r too). Returns exit code."""
         if self.cancelled:
             raise Cancelled()
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
         self._tail = []
         flags = NO_WINDOW | (BELOW_NORMAL if self._gentle else 0)  # low priority = PC stays responsive
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     creationflags=flags, env=env)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     creationflags=flags, env=child_env())
+        if self.cancelled:  # Cancel was pressed while the program was starting
+            kill_tree(self.proc)
         buf = ""
         fd = self.proc.stdout.fileno()
         while True:
@@ -859,18 +1102,40 @@ class App(tk.Tk):
         useful = [l for l in self._tail if not l.startswith(("out_time", "bitrate", "total_size", "speed",
                                                              "progress", "frame", "fps", "stream_", "dup_",
                                                              "drop_"))]
-        raise RuntimeError(what + "\n\n" + "\n".join(useful[-8:]))
+        raise RuntimeError(what + "\n\n" + ("\n".join(useful[-8:]) or
+                                            "The program stopped without a message. Is the disk full?"))
 
-    def _ffmpeg_progress(self, total):
+    def _ffmpeg_progress(self, total, seen):
         def handler(line):
-            m = re.match(r"out_time_(?:us|ms)=(\d+)", line)
-            if m and total:
-                self._frac(int(m.group(1)) / 1_000_000 / total)
+            m = re.match(r"out_time_us=(\d+)", line)
+            if m:
+                seen["us"] = max(seen["us"], int(m.group(1)))
+                if total:
+                    self._frac(int(m.group(1)) / 1_000_000 / total)
         return handler
+
+    @staticmethod
+    def _publish(tmp_path, final):
+        """Give a finished file its real name. Nothing half-done ever carries it, and no other file is replaced."""
+        stem, ext = os.path.splitext(final)
+        n = 0
+        while True:
+            try:
+                os.rename(tmp_path, final)
+                return final
+            except FileExistsError:  # appeared while we were working
+                n += 1
+                final = f"{stem}_{n}{ext}"
 
     def _work(self, o):
         tmp = tempfile.mkdtemp(prefix="v2a_")
-        made = []
+        made = []    # finished files, they stay whatever happens later
+        parts = []   # unfinished files next to them, always removed at the end
+        note = ""
+
+        def part_file(suffix, ext):
+            parts.append(os.path.join(o["outdir"], f"{o['stem']}{suffix}.part.{ext}"))
+            return parts[-1], os.path.join(o["outdir"], f"{o['stem']}{suffix}.{ext}")
         self._gentle = o["gentle"]
         gentle_args = ["--gentle"] if o["gentle"] else []
         try:
@@ -891,12 +1156,15 @@ class App(tk.Tk):
             if o["music"]:
                 vocals = os.path.join(tmp, "vocals.wav")
                 music_w = os.path.join(tmp, "music.wav") if o["music_file"] else None
-                cmd = [VENV_PY, "-u", SEP_SCRIPT, "--ffmpeg", self.ffmpeg, "--src", o["src"],
+                # -P: never import from the helper's own folder, in the .exe it holds files of another Python version
+                cmd = [VENV_PY, "-P", "-u", SEP_SCRIPT, "--ffmpeg", self.ffmpeg, "--src", o["src"],
                        "--out-vocals", vocals] + gentle_args
                 if o["start"] > 0:
                     cmd += ["--ss", f"{o['start']:.3f}"]
                 if o["length"]:
                     cmd += ["--t", f"{o['length']:.3f}"]
+                if o["total"]:
+                    cmd += ["--total", f"{o['total']:.3f}"]
                 if music_w:
                     cmd += ["--out-music", music_w]
                 self._set_stage("Removing music with AI...", *plan["music"])
@@ -913,18 +1181,18 @@ class App(tk.Tk):
                     m = re.search(r"(\d{1,3})%\|", line)
                     if m and loading["on"]:
                         self._ui(self.var_status.set, f"Downloading the AI model (one time)... {m.group(1)}%")
-                    elif m:
+                    m = re.match(r"PCT:\s*(\d+)", line)
+                    if m:
                         self._frac(int(m.group(1)) / 100)
                 if self._run(cmd, on_sep) != 0 or not os.path.exists(vocals):
                     self._fail("Music removal failed.")
                 in_args = ["-i", vocals]
-                enc_total = o["length"] if o["length"] else None
             else:
                 music_w = None
                 in_args = (["-ss", f"{o['start']:.3f}"] if o["start"] > 0 else []) + ["-i", o["src"]]
                 if o["length"]:
                     in_args += ["-t", f"{o['length']:.3f}"]
-                enc_total = o["total"]
+            threads = ["-threads", "2"] if o["gentle"] else []
 
             # ---- encode (+ a 16k mono wav for transcription)
             wav16 = None
@@ -932,42 +1200,48 @@ class App(tk.Tk):
                 fast = o["audio"] and o["copy"]
                 self._set_stage("Copying the audio track (no re-encode)..." if fast else "Creating audio...",
                                 *plan["encode"])
-                cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + in_args
+                cmd = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + threads + in_args
                 if o["audio"]:
-                    final = os.path.join(o["outdir"], f"{o['stem']}{o['voice_sfx']}.{o['fmt']['ext']}")
+                    part, final = part_file(o["voice_sfx"], o["fmt"]["ext"])
                     codec = ["-c:a", "copy"] if o["copy"] else o["fmt"]["args"](o["quality"])
-                    cmd += ["-map", "0:a:0"] + o["filters"] + codec + [final]
-                    made.append(final)
+                    cmd += ["-map", "0:a:0"] + o["filters"] + codec + threads + [part]
                 if o["txt"] or o["srt"]:
                     wav16 = os.path.join(tmp, "speech16k.wav")
                     cmd += ["-map", "0:a:0"] + o["filters"] + ["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav16]
                 cmd += ["-progress", "pipe:1", "-nostats"]
-                if self._run(cmd, self._ffmpeg_progress(enc_total)) != 0:
+                seen = {"us": 0}
+                if self._run(cmd, self._ffmpeg_progress(o["total"], seen)) != 0:
                     self._fail("Creating the audio failed.")
+                if not seen["us"]:
+                    raise RuntimeError("There is no audio in the selected part. Is the start time after the end of the file?")
+                if o["audio"]:
+                    made.append(self._publish(part, final))
                 if music_w and o["audio"]:
-                    mfinal = os.path.join(o["outdir"], f"{o['stem']}_music.{o['fmt']['ext']}")
-                    c2 = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", music_w, "-map", "0:a:0"] \
-                        + o["fmt"]["args"](o["quality"]) + [mfinal]
+                    part, final = part_file("_music", o["fmt"]["ext"])
+                    c2 = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"] + threads + ["-i", music_w, "-map", "0:a:0"] \
+                        + o["fmt"]["args"](o["quality"]) + threads + [part]
                     if self._run(c2) != 0:
                         self._fail("Creating the music file failed.")
-                    made.append(mfinal)
+                    made.append(self._publish(part, final))
 
             # ---- transcription
             if o["txt"] or o["srt"]:
                 self._set_stage("Starting transcription...", *plan["text"])
-                base = os.path.join(o["outdir"], o["stem"])
-                cmd = [VENV_PY, "-u", TRANS_SCRIPT, "--audio", wav16, "--model", o["wmodel"],
+                base = os.path.join(tmp, "text")
+                cmd = [VENV_PY, "-P", "-u", TRANS_SCRIPT, "--audio", wav16, "--model", o["wmodel"],
                        "--language", o["lang"], "--out-base", base, "--offset", str(o["offset"])] + gentle_args
                 if o["txt"]:
                     cmd.append("--txt")
-                    made.append(base + ".txt")
                 if o["srt"]:
                     cmd.append("--srt")
-                    made.append(base + ".srt")
 
                 loading = {"on": False}
 
                 def on_tr(line):
+                    nonlocal note
+                    if line == "NOSPEECH":
+                        note = "No speech was recognized, so no transcript was made."
+                        return
                     if line.startswith("STATUS:"):
                         text = line[7:].strip()
                         loading["on"] = text.startswith("Loading")
@@ -984,49 +1258,58 @@ class App(tk.Tk):
                         self._frac(int(m.group(1)) / 100)
                 if self._run(cmd, on_tr) != 0:
                     self._fail("Transcription failed.")
-
-            made = [p for p in made if os.path.exists(p)]
-            self._ui(self._finish_ok, made)
+                for ext in ("txt", "srt"):
+                    if o[ext] and os.path.exists(f"{base}.{ext}"):
+                        part, final = part_file("", ext)
+                        shutil.copyfile(f"{base}.{ext}", part)
+                        made.append(self._publish(part, final))
+            done = (self._finish_ok, made, note)
         except Cancelled:
-            for p in made:
+            done = (self._finish_err, None, made)
+        except Exception as e:  # noqa: BLE001
+            done = (self._finish_err, str(e), made)
+        for _ in range(20):  # a just-killed ffmpeg can hold its file for a moment
+            parts = [p for p in parts if os.path.exists(p)]
+            if not parts:
+                break
+            for p in parts:
                 try:
                     os.remove(p)
                 except OSError:
-                    pass
-            self._ui(self._finish_err, None)
-        except Exception as e:  # noqa: BLE001
-            for p in made:
-                try:
-                    if os.path.getsize(p) == 0:
-                        os.remove(p)
-                except OSError:
-                    pass
-            self._ui(self._finish_err, str(e))
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+                    time.sleep(0.1)
+        remove_tree(tmp)
+        self._ui(*done)
 
-    def _finish_ok(self, files):
-        self.proc = None
+    def _finish_ok(self, files, note=""):
+        self.proc = self.worker = None
+        if self.closing:
+            return
         self._busy(False)
         self.btn_go.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         self.bar["value"] = 100
         names = "\n".join("  " + os.path.basename(f) for f in files)
-        self.var_status.set("Done! " + ", ".join(os.path.basename(f) for f in files))
-        if files and messagebox.askyesno("Done", f"Files created:\n{names}\n\nOpen the folder?"):
+        self.var_status.set(" ".join(x for x in ("Done! " + ", ".join(os.path.basename(f) for f in files) + "." * bool(note)
+                                                 if files else "", note) if x))
+        if not files:
+            messagebox.showinfo("Nothing to save", note)
+        elif messagebox.askyesno("Done", f"Files created:\n{names}\n\n{note + chr(10) * 2 if note else ''}Open the folder?"):
             subprocess.Popen(["explorer", "/select,", os.path.normpath(files[0])])
 
-    def _finish_err(self, err):
-        self.proc = None
+    def _finish_err(self, err, kept=()):
+        self.proc = self.worker = None
+        if self.closing:
+            return
         self._busy(False)
         self.btn_go.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
         self.bar["value"] = 0
+        kept = " Already finished and kept: " + ", ".join(os.path.basename(f) for f in kept) if kept else ""
         if err is None:
-            self.var_status.set("Cancelled.")
+            self.var_status.set("Cancelled." + kept)
         else:
-            self.var_status.set("Failed.")
-            messagebox.showerror("Failed", err[-1200:])
+            self.var_status.set("Failed." + kept)
+            messagebox.showerror("Failed", err[-1200:] + ("\n\n" + kept.strip() if kept else ""))
 
 
 class InstallWindow(tk.Toplevel):
@@ -1035,13 +1318,13 @@ class InstallWindow(tk.Toplevel):
     def __init__(self, app, which, steps, on_done):
         super().__init__(app)
         self.title("Installing...")
-        self.geometry("640x380")
+        self.geometry(f"{app.px(640)}x{app.px(380)}")
         self.configure(bg=BG)
         self.on_done = on_done
         self.which = which
         self.steps = steps
         self.proc = None
-        self.closed = False
+        self.closed = False   # window gone or Stop pressed
         self.text = tk.Text(self, wrap="word", height=16, font=("Consolas", 9), bg=FIELD, fg=FG,
                             insertbackground=FG, relief="flat", highlightthickness=1,
                             highlightbackground=BORDER)
@@ -1054,9 +1337,17 @@ class InstallWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.stop)
         threading.Thread(target=self.run, daemon=True).start()
 
+    def _ui(self, fn, *args):
+        def call():
+            if not self.closed:
+                fn(*args)
+        try:
+            self.after(0, call)
+        except (RuntimeError, tk.TclError):
+            pass  # window closed
+
     def log(self, s):
-        if not self.closed:
-            self.after(0, self._log, s)
+        self._ui(self._log, s)
 
     def _log(self, s):
         self.text.insert("end", s + "\n")
@@ -1064,18 +1355,16 @@ class InstallWindow(tk.Toplevel):
 
     def stop(self):
         self.closed = True
-        if self.proc:
-            try:
-                self.proc.kill()
-            except OSError:
-                pass
+        kill_tree(self.proc)
         self.destroy()
         self.on_done()
 
     def _exec(self, cmd):
         self.log("> " + " ".join(cmd[2:] if len(cmd) > 2 else cmd))
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     creationflags=NO_WINDOW)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     creationflags=NO_WINDOW, env=child_env())
+        if self.closed:
+            kill_tree(self.proc)
         buf = ""
         fd = self.proc.stdout.fileno()
         while True:
@@ -1090,35 +1379,53 @@ class InstallWindow(tk.Toplevel):
                     self.log(line.strip())
         return self.proc.wait()
 
-    def run(self):
-        ok = True
-        if not os.path.exists(VENV_PY):
-            os.makedirs(DATA_DIR, exist_ok=True)
-            py = base_python()
-            if not py:
-                self.log("Python 3.11 or newer is needed for the AI features. "
-                         "Install it from python.org (tick 'Add to PATH'), then press Install again.")
-                ok = False
-            else:
-                ok = self._exec([py, "-m", "venv", VENV_DIR]) == 0
-        for step in self.steps if ok else []:
+    def _make_venv(self):
+        """A working environment in VENV_DIR. One that was stopped half-way (or whose Python was
+        uninstalled) is rebuilt instead of failing for ever."""
+        if os.path.exists(VENV_PY):
+            info = python_info([VENV_PY])
+            if info and info[1] in PY_VERSIONS and self._exec([VENV_PY, "-m", "pip", "--version"]) == 0:
+                return True
             if self.closed:
-                return
-            if self._exec([VENV_PY, "-m", "pip"] + step + ["--disable-pip-version-check"]) != 0:
-                ok = False
-                break
-        if self.closed:
-            return
-        if ok:
-            try:
+                return False
+            self.log("The AI folder is incomplete, making it again...")
+            for which in ("music", "whisper"):
+                if os.path.exists(marker(which)):
+                    os.remove(marker(which))
+        if os.path.exists(VENV_DIR):
+            remove_tree(VENV_DIR)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        py = base_python()
+        if not py:
+            self.log("The AI features need Python 3.11, 3.12, 3.13 or 3.14 (64-bit) from python.org "
+                     "(not the Microsoft Store version).\nInstall it, then press Install again.")
+            return False
+        return not self.closed and self._exec([py, "-m", "venv", VENV_DIR]) == 0
+
+    def run(self):
+        ok = False
+        try:
+            ok = self._make_venv()
+            for step in self.steps if ok else []:
+                if self.closed:
+                    return
+                if self._exec([VENV_PY, "-m", "pip"] + step + ["--disable-pip-version-check"]) != 0:
+                    ok = False
+                    break
+            if ok and not self.closed:
                 with open(marker(self.which), "w") as f:
                     f.write("ok")
-            except OSError:
-                pass
-        self.log("\nDone! You can close this window." if ok else "\nInstall failed. See the log above.")
-        self.after(0, self.bar.stop)
-        self.after(0, lambda: self.btn.configure(text="Close"))
+        except OSError as e:
+            ok = False
+            self.log(str(e))
         self.proc = None
+        self._ui(self._finished, ok)
+
+    def _finished(self, ok):
+        self._log("\nDone! You can close this window." if ok else "\nInstall failed. See the log above.")
+        self.title("Installed" if ok else "Install failed")
+        self.bar.stop()
+        self.btn.configure(text="Close")
         self.on_done()
 
 
@@ -1128,6 +1435,8 @@ if __name__ == "__main__":
         # own taskbar identity: not grouped under "Python", shows our icon
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        if FROZEN:  # programs we start must load their own DLLs, not the ones inside the .exe folder
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
     except Exception:  # noqa: BLE001
         pass
     App().mainloop()

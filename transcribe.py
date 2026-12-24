@@ -2,7 +2,7 @@
 
 Usage (called by video_to_audio.py):
   transcribe.py --audio A.wav --model medium [--language ur] --out-base PATH_WITHOUT_EXT [--txt] [--srt] [--offset SEC] [--gentle]
-Prints 'STATUS: ...' and 'PCT: n' lines.
+Prints 'STATUS: ...' and 'PCT: n' lines. Writes no file when nothing was said (prints 'NOSPEECH').
 """
 import argparse
 import sys
@@ -23,22 +23,34 @@ def srt_time(sec):
 
 
 def add_cuda_dlls():
-    """ctranslate2 needs cuBLAS/cuDNN. PyTorch (same venv) already ships them in torch/lib: reuse, no extra download."""
+    """ctranslate2 needs cuBLAS/cuDNN: from PyTorch (torch/lib) when the music package is installed too,
+    else from NVIDIA's own pip packages (nvidia/<lib>/bin)."""
     import os
     for base in sys.path:
-        d = os.path.join(base, "torch", "lib")
-        if os.path.isdir(d) and os.path.exists(os.path.join(d, "cublas64_12.dll")):
-            os.add_dll_directory(d)
-            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+        dirs = [os.path.join(base, "torch", "lib")]
+        if not os.path.exists(os.path.join(dirs[0], "cublas64_12.dll")):
+            dirs = [os.path.join(base, "nvidia", lib, "bin") for lib in ("cublas", "cudnn")]
+        dirs = [d for d in dirs if os.path.isdir(d)]
+        if dirs:
+            for d in dirs:
+                os.add_dll_directory(d)
+            os.environ["PATH"] = os.pathsep.join(dirs + [os.environ.get("PATH", "")])
             return
+
+
+def gpu_compute(gentle):
+    """The best number format this card can do (cards before GTX 16xx/RTX have no fast float16)."""
+    import ctranslate2
+    can = ctranslate2.get_supported_compute_types("cuda")
+    order = ["int8_float16", "int8_float32"] if gentle else ["float16", "float32"]
+    return next((c for c in order if c in can), "default")
 
 
 def transcribe(a, device, compute):
     from faster_whisper import WhisperModel
     status(f"Loading model: {a.model} ({'GPU' if device == 'cuda' else 'CPU'}) - first run downloads it...")
     if a.gentle:
-        # fewer CPU threads; on GPU use the lighter int8 mix (less VRAM)
-        compute = "int8_float16" if device == "cuda" else compute
+        # fewer CPU threads (on the GPU gpu_compute() picks the lighter int8 mix: less VRAM)
         model = WhisperModel(a.model, device=device, compute_type=compute, cpu_threads=2, num_workers=1)
     else:
         model = WhisperModel(a.model, device=device, compute_type=compute)
@@ -117,17 +129,22 @@ def main():
     result = None
     if has_gpu:
         try:
-            result = transcribe(a, "cuda", "float16")
+            result = transcribe(a, "cuda", gpu_compute(a.gentle))
         except Exception as e:  # noqa: BLE001
-            status(f"GPU did not work ({type(e).__name__}), falling back to CPU...")
+            print(f"GPU error: {e!r}", file=sys.stderr, flush=True)
+            status("The graphics card could not be used, transcribing on the CPU (slower)...")
     if result is None:
         result = transcribe(a, "cpu", "int8")
     segs, info = result
     status(f"Detected language: {info.language}")
 
+    lines = regroup(segs, 220, 60, 1)
+    if not lines:
+        print("NOSPEECH", flush=True)
+        return
     if a.txt:
         with open(a.out_base + ".txt", "w", encoding="utf-8") as f:
-            f.write("\n".join(t for _, _, t in regroup(segs, 220, 60, 1)) + "\n")
+            f.write("\n".join(t for _, _, t in lines) + "\n")
     if a.srt:
         with open(a.out_base + ".srt", "w", encoding="utf-8") as f:
             for n, (start, end, text) in enumerate(regroup(segs, 80, 6.0, 20), 1):

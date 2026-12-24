@@ -9,8 +9,8 @@ A small Windows desktop tool that turns a video (or audio file) into clean audio
 - **Remove noise** and **normalize volume** (ffmpeg).
 - **Transcript (TXT) and SRT subtitles:** AI transcription (faster-whisper), about 99 languages including Urdu, English, Punjabi and Arabic.
 - Every feature is its own checkbox. Presets for "audio only", "transcript only" and "clean voice".
-- Stream copy when the source audio already is the wanted format (instant, no quality loss).
-- Gentle mode keeps CPU/GPU load low. Dark and light themes with a choice of accent colour.
+- Stream copy when the source audio already is the wanted format at the chosen quality or below (instant, no quality loss).
+- Gentle mode lowers the CPU/GPU load: low priority, fewer CPU threads, less video memory, short pauses between the AI steps. Dark and light themes with a choice of accent colour.
 
 ## Screenshots
 
@@ -25,13 +25,13 @@ A small Windows desktop tool that turns a video (or audio file) into clean audio
 Get the latest **`Husnexa-Clip-Voice-Windows.zip`** from [Releases](https://github.com/Husnexa/husnexa-clip-voice/releases/latest),
 unzip it anywhere and run `Husnexa Clip Voice.exe`. No Python needed for converting audio; you only need
 [ffmpeg](https://ffmpeg.org/) (for example `winget install Gyan.FFmpeg`). Music removal and transcripts still need
-Python 3.11+ installed, because their AI packages are installed into their own folder the first time.
+Python 3.11 to 3.14 (64-bit, from [python.org](https://www.python.org/downloads/)) installed, because their AI packages are installed into their own folder the first time.
 
 ## Requirements
 
 - Windows 10/11
-- Python 3.11 or newer (with tkinter, included in the standard installer)
-- [ffmpeg](https://ffmpeg.org/) on your PATH (for example `winget install Gyan.FFmpeg`)
+- Python 3.11 to 3.14, 64-bit, from python.org (tkinter is included; the Microsoft Store version does not work for the AI features)
+- [ffmpeg](https://ffmpeg.org/) on your PATH (for example `winget install Gyan.FFmpeg`), or choose it once with **Set ffmpeg...**
 - Optional: an NVIDIA GPU makes the AI features much faster
 
 ## Run
@@ -44,7 +44,8 @@ or double-click `run.bat`.
 
 ## Optional AI features
 
-Music removal and transcription need extra packages (PyTorch + Demucs, faster-whisper), about 2-3 GB in total.
+Music removal and transcription need extra packages (PyTorch + Demucs, faster-whisper): about 3 GB with
+an NVIDIA GPU, about 300 MB without one.
 They are **not** installed by default. Press the **Install** button next to the option inside the app; the packages go
 into their own virtual environment at `%LOCALAPPDATA%\VideoToAudio\venv`, so your system Python is not touched.
 AI models are downloaded the first time you use them.
@@ -57,7 +58,8 @@ AI models are downloaded the first time you use them.
 | `separate_voice.py` | helper: music removal with Demucs |
 | `transcribe.py` | helper: transcript and SRT with faster-whisper |
 | `run.bat` | starts the app without a console window |
-| `icon.ico`, `app_icon.png`, `logo_small*.png`, `icons/` | icon and logo files |
+| `build.ps1` | builds the Windows `.exe` and the zip for a release |
+| `icon.ico`, `app_icon.png`, `logo_small*.png` | icon and logo files |
 
 ## Third-party tools
 
@@ -66,7 +68,7 @@ The app calls [ffmpeg](https://ffmpeg.org/), [Demucs](https://github.com/adefoss
 
 ## Support
 
-Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/husnexa-clip-voice/issues).
+Questions, problems or ideas: visit **[husnexa.pk](https://husnexa.pk)** or [open an issue](https://github.com/Husnexa/husnexa-clip-voice/issues).
 
 ## License
 
