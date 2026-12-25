@@ -68,7 +68,7 @@ The app calls [ffmpeg](https://ffmpeg.org/), [Demucs](https://github.com/adefoss
 
 ## Support
 
-Questions, problems or ideas: visit **[husnexa.pk](https://husnexa.pk)** or [open an issue](https://github.com/Husnexa/husnexa-clip-voice/issues).
+Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/husnexa-clip-voice/issues).
 
 ## License
 
