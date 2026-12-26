@@ -30,8 +30,8 @@ Python 3.11 to 3.14 (64-bit, from [python.org](https://www.python.org/downloads/
 ## Requirements
 
 - Windows 10/11
-- Python 3.11 to 3.14, 64-bit, from python.org (tkinter is included; the Microsoft Store version does not work for the AI features)
 - [ffmpeg](https://ffmpeg.org/) on your PATH (for example `winget install Gyan.FFmpeg`), or choose it once with **Set ffmpeg...**
+- Only for music removal and transcripts, or to run from source: Python 3.11 to 3.14, 64-bit, from python.org (tkinter is included; the Microsoft Store version does not work for the AI features)
 - Optional: an NVIDIA GPU makes the AI features much faster
 
 ## Run
